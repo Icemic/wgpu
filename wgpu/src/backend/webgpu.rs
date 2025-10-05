@@ -3805,19 +3805,75 @@ impl Drop for WebSurfaceOutputDetail {
     }
 }
 
+pub fn black_box<T>(dummy: T) -> T {
+    unsafe {
+        let ret = std::ptr::read_volatile(&dummy);
+        std::mem::forget(dummy);
+        ret
+    }
+}
+
+impl WebBufferMappedRange {
+    fn get_actual_mapping_vec_lite(&self) -> Vec<u8> {
+        let length = self.actual_mapping.length() as usize;
+        let mut vec = Vec::with_capacity(length);
+
+        for i in 0..length {
+            let value = self.actual_mapping.get_index(i as u32);
+            vec.push(value);
+        }
+
+        vec
+    }
+
+    fn get_actual_mapping_vec(&self) -> Vec<u8> {
+        let length = self.actual_mapping.length() as usize;
+        let mut vec = Vec::with_capacity(length);
+
+        let buf = wasm_bindgen::memory();
+        let mem = buf.unchecked_ref::<js_sys::WebAssembly::Memory>();
+        let all_wasm_memory = js_sys::Uint8Array::new(&mem.buffer());
+        let offset = vec.as_mut_ptr() as u32 / std::mem::size_of::<u8>() as u32;
+        // all_wasm_memory.set(&self.actual_mapping, offset);
+        // unsafe {
+        //     // Safety: we just initialized the whole buffer above
+        //     vec.set_len(length);
+        // }
+        let set_fn = js_sys::Reflect::get(&all_wasm_memory, &"set".into()).unwrap();
+        let set_fn = set_fn.unchecked_ref::<js_sys::Function>();
+
+        match set_fn.call2(&all_wasm_memory, &self.actual_mapping, &offset.into()) {
+            Ok(_) => {
+                unsafe {
+                    // Safety: we just initialized the whole buffer above
+                    vec.set_len(length);
+                }
+            }
+            Err(_) => {
+                // Fall back to element-wise copy which is less efficient but always works
+                for i in 0..length {
+                    let value = self.actual_mapping.get_index(i as u32);
+                    vec.push(value);
+                }
+            }
+        }
+
+        vec
+    }
+}
+
 impl dispatch::BufferMappedRangeInterface for WebBufferMappedRange {
     #[inline]
     fn slice(&self) -> &[u8] {
         self.temporary_mapping
-            .get_or_init(|| self.actual_mapping.to_vec())
+            .get_or_init(|| self.get_actual_mapping_vec())
             .as_slice()
     }
 
     #[inline]
     fn slice_mut(&mut self) -> &mut [u8] {
         self.temporary_mapping_modified = true;
-        self.temporary_mapping
-            .get_or_init(|| self.actual_mapping.to_vec());
+        self.temporary_mapping.get_or_init(|| self.get_actual_mapping_vec());
         self.temporary_mapping.get_mut().unwrap()
     }
 
@@ -3843,6 +3899,11 @@ impl Drop for WebBufferMappedRange {
             self.actual_mapping
                 .set(&js_sys::Uint8Array::view(temporary_mapping_slice), 0);
         }
+        // // Copy data element by element to avoid creating new ArrayBuffers that might
+        // // fail due to WASM memory growth in high-load scenarios
+        // for (i, &byte) in temporary_mapping_slice.iter().enumerate() {
+        //     self.actual_mapping.set_index(i as u32, byte);
+        // }
     }
 }
 
